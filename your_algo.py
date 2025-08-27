@@ -1,5 +1,6 @@
 from base import Exchange, Trade, Order, Product, Msg, Rest
 from typing import List, Dict
+import numpy as np
 
 class PlayerAlgorithm:
     """
@@ -22,8 +23,38 @@ class PlayerAlgorithm:
         self.bids = []
         self.asks = []
         self.order_book_data = []  # Store complete order book data for visualization
-        # Initialize any other global variables you may need here
-        # Examples: position tracking, risk management parameters, strategy state variables
+        
+        # ==================== TUNABLE PARAMETERS ====================
+        # Strategy toggles
+        self.ENABLE_WHALE_STRATEGY = True
+        self.ENABLE_MARKET_MAKING = False
+        
+        # Whale Strategy Parameters
+        self.WHALE_VOLUME_THRESHOLD = 1000  # Volume threshold to detect whale activity
+        self.WHALE_POSITION_LIMIT = 200     # Maximum position size for whale strategy
+        self.WHALE_NEUTRALIZE_STEPS = 200    # N timesteps for position neutralization
+        self.WHALE_FAR_THRESHOLD = 60       # x: distance from 0 to consider "far"
+        self.WHALE_CLOSE_THRESHOLD = 30     # y: distance from 0 to consider "close"
+        
+        # Market Making Parameters
+        self.MARKET_MAKING_ORDER_SIZE = 10  # Order size for bids and asks
+        self.MARKET_MAKING_POSITION_LIMIT = 50  # Position limit for market making
+        self.MARKET_MAKING_SPREAD_PERCENT = 0.1  # x% spread around market maker prices
+        self.MARKET_MAKING_MAX_ORDER_SIZE = 21   # Maximum order size to continue market making
+        
+        # Position tracking
+        self.current_position = 0  # Current position (positive = long, negative = short)
+        self.active_orders = {}    # Track active orders by order_id
+        self.position_history = [] # Track position over time for rolling average
+        
+        # Whale strategy state
+        self.whale_detected = False
+        self.whale_direction = None  # "buy" or "sell"
+        self.whale_start_timestamp = None
+        self.whale_neutralize_countdown = 0
+        
+        # Market making state
+        self.market_making_active = True
 
     def send_messages(self, book: Dict[str, Dict[str, List[Rest]]]) -> List[Msg]:
         """
@@ -43,53 +74,274 @@ class PlayerAlgorithm:
         Returns:
             List[Msg]: List of messages to send to the exchange (orders, cancellations, etc.)
         """
-
-        """
-        This method returns a list of Msg objects you want to send to the exchange.
-        There are two types of messages you may want to send: 
-
-        1. Sending an order (Msg with "ORDER" type and Order object)
-        2. Removing an order (Msg with "REMOVE" type and order ID)
-        
-        When sending an order, your Msg object should be created with:
-        - First argument: the string "ORDER"
-        - Second argument: an Order object with your desired trade parameters
-        
-        When removing an order, your Msg object should be created with:
-        - First argument: the string "REMOVE" 
-        - Second argument: the ID of the order you want to cancel
-
-        To make sending and removing orders easier, we have provided the helper functions:
-        - create_order(): Creates a new order message
-        - remove_order(): Creates a cancel order message
-        """
-
         messages = []
         
-        # Example trading logic: Place a buy order on the first cycle
-        # This is just a demonstration - replace with your actual strategy
-        if self.timestamp_num == 0:
-            # Place a buy order for 5 units of UEC at price 1005)
-            messages.append(self.create_order("UEC", 5, 1005, "Buy"))
+        # Store order book data for analysis
+        self._store_order_book_data(book)
+        
+        # Check if we're at the end of the simulation (neutralize position)
+        if self.timestamp_num >= 19999:
+            messages.extend(self._neutralize_position(book))
+            self.timestamp_num += 1
+            return messages
+        
+        # Calculate current market metrics
+        total_volume, whale_volume = self._calculate_total_volume(book)
+        mid_price = self._calculate_mid_price(book)
+        
+        # Update position history for rolling average
+        self.position_history.append(self.current_position)
+        if len(self.position_history) > self.WHALE_NEUTRALIZE_STEPS:
+            self.position_history.pop(0)
+        
+        # Whale Strategy
+        if self.ENABLE_WHALE_STRATEGY:
+            whale_messages = self._execute_whale_strategy(book, total_volume, whale_volume, mid_price)
+            messages.extend(whale_messages)
+        
+        # Market Making Strategy (only if whale strategy is not active)
+        if self.ENABLE_MARKET_MAKING and not self.whale_detected:
+            market_making_messages = self._execute_market_making_strategy(book)
+            messages.extend(market_making_messages)
+        
+        self.timestamp_num += 1
+        return messages
 
-        if self.timestamp_num == 1:
-            messages.append(self.create_order("UEC", 5, 1005, "Sell"))
-
-
+    def _calculate_total_volume(self, book: Dict[str, Dict[str, List[Rest]]]) -> int:
+        """Calculate total volume in the order book."""
+        total_volume = 0
+        whale_volume = 0
+        for ticker in book:
+            for side in ['Bids', 'Asks']:
+                for order in book[ticker][side]:
+                    total_volume += order.size
+                    # Track whale volume specifically
+                    if order.bot_name == 'whale':
+                        whale_volume += order.size
+        return total_volume, whale_volume
     
+    def _calculate_mid_price(self, book: Dict[str, Dict[str, List[Rest]]]) -> float:
+        """Calculate mid price from best bid and ask."""
+        best_bid = book["UEC"]["Bids"][0].price if book["UEC"]["Bids"] else None
+        best_ask = book["UEC"]["Asks"][0].price if book["UEC"]["Asks"] else None
+        
+        if best_bid and best_ask:
+            return (best_bid + best_ask) / 2
+        elif best_bid:
+            return best_bid
+        elif best_ask:
+            return best_ask
+        else:
+            return 1000  # Default mid price if no orders
+    
+    def _execute_whale_strategy(self, book: Dict[str, Dict[str, List[Rest]]], total_volume: int, whale_volume: int, mid_price: float) -> List[Msg]:
+        """Execute the whale strategy."""
+        messages = []
+        
+        # Check for whale detection - detect based on whale volume specifically
+        if whale_volume > self.WHALE_VOLUME_THRESHOLD and not self.whale_detected:
+            self.whale_detected = True
+            self.whale_start_timestamp = self.timestamp_num
+            
+            # Determine whale direction based on whale orders specifically
+            whale_bid_volume = sum(order.size for order in book["UEC"]["Bids"] if order.bot_name == 'whale')
+            whale_ask_volume = sum(order.size for order in book["UEC"]["Asks"] if order.bot_name == 'whale')
+            
+            if whale_bid_volume > whale_ask_volume:
+                self.whale_direction = "buy"
+            else:
+                self.whale_direction = "sell"
+            
+            # Print whale detection information
+            print(f"🐋 WHALE DETECTED! Timestamp: {self.timestamp_num}, Whale Volume: {whale_volume}, Direction: {self.whale_direction}")
+            print(f"   Whale Bid Volume: {whale_bid_volume}, Whale Ask Volume: {whale_ask_volume}, Threshold: {self.WHALE_VOLUME_THRESHOLD}")
+            
+            # Cancel all existing orders
+            messages.extend(self._cancel_all_orders())
+            
+            # Place whale orders
+            whale_messages = self._place_whale_orders(book, mid_price)
+            messages.extend(whale_messages)
+        
+        # Check for position neutralization
+        elif self.whale_detected:
+            if self._should_neutralize_whale_position():
+                messages.extend(self._neutralize_whale_position(book))
+                self.whale_detected = False
+                self.whale_direction = None
+                self.whale_start_timestamp = None
+                self.whale_neutralize_countdown = 0
+            # Also reset whale detection if whale volume drops below threshold (allows detecting multiple whales)
+            elif whale_volume < self.WHALE_VOLUME_THRESHOLD * 0.5:  # Reset when whale volume drops to 50% of threshold
+                print(f"🔄 Whale volume dropped to {whale_volume}, resetting detection for new whales")
+                self.whale_detected = False
+                self.whale_direction = None
+                self.whale_start_timestamp = None
+                self.whale_neutralize_countdown = 0
+        
+        return messages
+    
+    def _should_neutralize_whale_position(self) -> bool:
+        """Check if whale position should be neutralized based on rolling average."""
+        if len(self.position_history) < self.WHALE_NEUTRALIZE_STEPS:
+            return False
+        
+        # Calculate short-term rolling average
+        recent_positions = self.position_history[-self.WHALE_NEUTRALIZE_STEPS:]
+        rolling_avg = np.mean(recent_positions)
+        
+        # Check if position transitioned from far to close to 0
+        if abs(rolling_avg) <= self.WHALE_CLOSE_THRESHOLD:
+            # Check if it was previously far from 0
+            earlier_positions = self.position_history[:-self.WHALE_NEUTRALIZE_STEPS]
+            if earlier_positions and abs(np.mean(earlier_positions)) > self.WHALE_FAR_THRESHOLD:
+                return True
+        
+        return False
+    
+    def _place_whale_orders(self, book: Dict[str, Dict[str, List[Rest]]], mid_price: float) -> List[Msg]:
+        """Place orders for whale strategy."""
+        messages = []
+        
+        if self.whale_direction == "buy":
+            # Place aggressive buy orders - trade maximum position when whale detected
+            max_buy_size = self.WHALE_POSITION_LIMIT - self.current_position
+            if max_buy_size > 0:
+                # Use the full available position size, not limited by MARKET_MAKING_ORDER_SIZE
+                order_size = max_buy_size
+                if order_size > 0:
+                    # Place order slightly above best ask to be aggressive
+                    best_ask = book["UEC"]["Asks"][0].price if book["UEC"]["Asks"] else mid_price + 1
+                    price = round(best_ask + 0.1, 1)  # Ensure multiple of 0.1
+                    order_msg = self.create_order("UEC", order_size, price, "Buy")
+                    messages.append(order_msg)
+                    print(f"   🚀 Placed MAX BUY order: {order_size} units at {price}")
+        
+        elif self.whale_direction == "sell":
+            # Place aggressive sell orders - trade maximum position when whale detected
+            max_sell_size = self.WHALE_POSITION_LIMIT + self.current_position
+            if max_sell_size > 0:
+                # Use the full available position size, not limited by MARKET_MAKING_ORDER_SIZE
+                order_size = max_sell_size
+                if order_size > 0:
+                    # Place order slightly below best bid to be aggressive
+                    best_bid = book["UEC"]["Bids"][0].price if book["UEC"]["Bids"] else mid_price - 1
+                    price = round(best_bid - 0.1, 1)  # Ensure multiple of 0.1
+                    order_msg = self.create_order("UEC", order_size, price, "Sell")
+                    messages.append(order_msg)
+                    print(f"   🚀 Placed MAX SELL order: {order_size} units at {price}")
+        
+        return messages
+    
+    def _execute_market_making_strategy(self, book: Dict[str, Dict[str, List[Rest]]]) -> List[Msg]:
+        """Execute the market making strategy."""
+        messages = []
+        
+        # Check if order sizes are acceptable for market making
+        max_order_size = max(
+            max((order.size for order in book["UEC"]["Bids"]), default=0),
+            max((order.size for order in book["UEC"]["Asks"]), default=0)
+        )
+        
+        if max_order_size >= self.MARKET_MAKING_MAX_ORDER_SIZE:
+            # Cancel all orders and skip this timestamp
+            messages.extend(self._cancel_all_orders())
+            return messages
+        
+        # Cancel existing orders to replace with new ones
+        messages.extend(self._cancel_all_orders())
+        
+        # Place market making orders
+        market_making_orders = self._place_market_making_orders(book)
+        messages.extend(market_making_orders)
+        
+        return messages
+    
+    def _place_market_making_orders(self, book: Dict[str, Dict[str, List[Rest]]]) -> List[Msg]:
+        """Place market making orders."""
+        messages = []
+        
+        best_bid = book["UEC"]["Bids"][0].price if book["UEC"]["Bids"] else 999
+        best_ask = book["UEC"]["Asks"][0].price if book["UEC"]["Asks"] else 1001
+        
+        # Place bid order (slightly above best bid) - ensure we don't exceed position limit
+        max_buy_size = self.MARKET_MAKING_POSITION_LIMIT - self.current_position
+        if max_buy_size > 0:
+            bid_price = round(best_bid + (best_bid * self.MARKET_MAKING_SPREAD_PERCENT / 100), 1)  # Ensure multiple of 0.1
+            order_size = min(self.MARKET_MAKING_ORDER_SIZE, max_buy_size)
+            if order_size > 0:
+                bid_order = self.create_order("UEC", order_size, bid_price, "Buy")
+                messages.append(bid_order)
+        
+        # Place ask order (slightly below best ask) - ensure we don't exceed position limit
+        max_sell_size = self.MARKET_MAKING_POSITION_LIMIT + self.current_position
+        if max_sell_size > 0:
+            ask_price = round(best_ask - (best_ask * self.MARKET_MAKING_SPREAD_PERCENT / 100), 1)  # Ensure multiple of 0.1
+            order_size = min(self.MARKET_MAKING_ORDER_SIZE, max_sell_size)
+            if order_size > 0:
+                ask_order = self.create_order("UEC", order_size, ask_price, "Sell")
+                messages.append(ask_order)
+        
+        return messages
+    
+    def _cancel_all_orders(self) -> List[Msg]:
+        """Cancel all active orders."""
+        messages = []
+        for order_id in list(self.active_orders.keys()):
+            cancel_msg = self.remove_order(order_id)
+            messages.append(cancel_msg)
+            del self.active_orders[order_id]
+        return messages
+    
+    def _neutralize_position(self, book: Dict[str, Dict[str, List[Rest]]]) -> List[Msg]:
+        """Neutralize position at the end of simulation."""
+        messages = []
+        
+        # Cancel all existing orders
+        messages.extend(self._cancel_all_orders())
+        
+        # Place orders to neutralize position
+        if self.current_position > 0:
+            # We have a long position, need to sell
+            neutralize_order = self.create_order("UEC", self.current_position, 999.0, "Sell")
+            messages.append(neutralize_order)
+        elif self.current_position < 0:
+            # We have a short position, need to buy
+            neutralize_order = self.create_order("UEC", abs(self.current_position), 1001.0, "Buy")
+            messages.append(neutralize_order)
+        
+        return messages
+    
+    def _neutralize_whale_position(self, book: Dict[str, Dict[str, List[Rest]]]) -> List[Msg]:
+        """Neutralize whale position when conditions are met."""
+        messages = []
+        
+        # Cancel all existing orders
+        messages.extend(self._cancel_all_orders())
+        
+        # Place orders to neutralize position
+        if self.current_position > 0:
+            # We have a long position, need to sell
+            neutralize_order = self.create_order("UEC", self.current_position, 999.0, "Sell")
+            messages.append(neutralize_order)
+        elif self.current_position < 0:
+            # We have a short position, need to buy
+            neutralize_order = self.create_order("UEC", abs(self.current_position), 1001.0, "Buy")
+            messages.append(neutralize_order)
+        
+        return messages
 
+    def _store_order_book_data(self, book: Dict[str, Dict[str, List[Rest]]]) -> None:
+        """Store order book data for analysis and visualization."""
+        # Store bid and ask prices for visualization
         if book["UEC"]["Bids"]:
-            order_bids_set = []
-            for x in range(len(book["UEC"]["Bids"])):
-                order_bids_set.append(book["UEC"]["Bids"][x].price)
+            order_bids_set = [order.price for order in book["UEC"]["Bids"]]
             self.bids.append(order_bids_set)
         else:
             self.bids.append([])
 
         if book["UEC"]["Asks"]:
-            order_asks_set = []
-            for x in range(len(book["UEC"]["Asks"])):
-                order_asks_set.append(book["UEC"]["Asks"][x].price)
+            order_asks_set = [order.price for order in book["UEC"]["Asks"]]
             self.asks.append(order_asks_set)
         else:
             self.asks.append([])
@@ -127,10 +379,6 @@ class PlayerAlgorithm:
         
         self.order_book_data.append(timestamp_data)
 
-
-        self.timestamp_num += 1
-        return messages
-
     def create_order(self, ticker: str, size: int, price: float, direction: str) -> Msg:
         """
         Creates a new order message for the exchange.
@@ -154,6 +402,15 @@ class PlayerAlgorithm:
         new_order = Order(ticker=ticker, price=price, size=size, order_id=order_idx,
                           agg_dir=direction, bot_name=self.name)
         new_message = Msg("ORDER", new_order)
+        
+        # Track the order
+        self.active_orders[order_idx] = {
+            'ticker': ticker,
+            'size': size,
+            'price': price,
+            'direction': direction
+        }
+        
         self.idx += 1
         return new_message
 
@@ -209,6 +466,25 @@ class PlayerAlgorithm:
         """
         for trade in trades:
             # Check if this bot participated in the trade (either as aggressor or resting order)
-            # This is just a demonstration - replace with your actual trade processing logic
             if trade.agg_bot == self.name or trade.rest_bot == self.name:
-                print("You did a trade!")
+                # Update position based on trade
+                if trade.agg_bot == self.name:
+                    # We were the aggressor
+                    if trade.agg_dir == "Buy":
+                        self.current_position += trade.size
+                    else:  # Sell
+                        self.current_position -= trade.size
+                else:
+                    # We were the resting order
+                    if trade.agg_dir == "Buy":
+                        self.current_position -= trade.size
+                    else:  # Sell
+                        self.current_position += trade.size
+                
+                # Remove the order from active orders if it was fully filled
+                if trade.agg_bot == self.name and trade.agg_order_id in self.active_orders:
+                    del self.active_orders[trade.agg_order_id]
+                if trade.rest_bot == self.name and trade.rest_order_id in self.active_orders:
+                    del self.active_orders[trade.rest_order_id]
+                
+                print(f"Trade executed! Position: {self.current_position}")
