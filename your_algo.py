@@ -21,6 +21,7 @@ class PlayerAlgorithm:
         self.timestamp_num = 0          # Counter to track the number of timestamps completed
         self.bids = []
         self.asks = []
+        self.order_book_data = []  # Store complete order book data for visualization
         # Initialize any other global variables you may need here
         # Examples: position tracking, risk management parameters, strategy state variables
 
@@ -68,30 +69,65 @@ class PlayerAlgorithm:
         # Example trading logic: Place a buy order on the first cycle
         # This is just a demonstration - replace with your actual strategy
         if self.timestamp_num == 0:
-            # Place a buy order for 5 units of UEC at price 1005
+            # Place a buy order for 5 units of UEC at price 1005)
             messages.append(self.create_order("UEC", 5, 1005, "Buy"))
 
+        if self.timestamp_num == 1:
+            messages.append(self.create_order("UEC", 5, 1005, "Sell"))
 
+
+    
 
         if book["UEC"]["Bids"]:
-            self.bids.append(book["UEC"]["Bids"][0].price)
+            order_bids_set = []
+            for x in range(len(book["UEC"]["Bids"])):
+                order_bids_set.append(book["UEC"]["Bids"][x].price)
+            self.bids.append(order_bids_set)
         else:
-            self.bids.append(None)
+            self.bids.append([])
 
         if book["UEC"]["Asks"]:
-            self.asks.append(book["UEC"]["Asks"][0].price)
+            order_asks_set = []
+            for x in range(len(book["UEC"]["Asks"])):
+                order_asks_set.append(book["UEC"]["Asks"][x].price)
+            self.asks.append(order_asks_set)
         else:
-            self.asks.append(None)
+            self.asks.append([])
 
+        # Store complete order book data for visualization
+        timestamp_data = {
+            'timestamp': self.timestamp_num,
+            'bids': [],
+            'asks': []
+        }
         
-
+        # Store bid orders with full details
+        if book["UEC"]["Bids"]:
+            for rest_order in book["UEC"]["Bids"]:
+                timestamp_data['bids'].append({
+                    'price': rest_order.price,
+                    'size': rest_order.size,
+                    'order_id': rest_order.order_id,
+                    'bot_name': rest_order.bot_name,
+                    'ticker': rest_order.ticker,
+                    'aggness': rest_order.aggness
+                })
         
-
-            
-
-
+        # Store ask orders with full details
+        if book["UEC"]["Asks"]:
+            for rest_order in book["UEC"]["Asks"]:
+                timestamp_data['asks'].append({
+                    'price': rest_order.price,
+                    'size': rest_order.size,
+                    'order_id': rest_order.order_id,
+                    'bot_name': rest_order.bot_name,
+                    'ticker': rest_order.ticker,
+                    'aggness': rest_order.aggness
+                })
         
-        
+        self.order_book_data.append(timestamp_data)
+
+
         self.timestamp_num += 1
         return messages
 
